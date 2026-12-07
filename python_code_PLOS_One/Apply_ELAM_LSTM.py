@@ -27,10 +27,8 @@ Parameters
 
 Returns
 -------
-- Trajectory Data: A comprehensive dataset containing time-series coordinates 
-  and velocity vectors for each simulated agent.
-- Visualizations: Static maps of fish tracks, interactive Bokeh HTML plots 
-  for individual ID tracking, and animated GIFs showing transient movement.
+- Trajectory data: CSV with positions, swimming velocities and flow velocities per agent.
+- Visualization: static map of the simulated tracks.
 
 
 License
@@ -53,7 +51,8 @@ Institution: Bundesanstalt für Wasserbau | BAW
 Copyright: (c) 2025, Bundesanstalt für Wasserbau | BAW
 """
 __version__ = 0.1
-__last_update__ = '15.12.2025'
+__last_update__ = '07.12.2026'
+
 # %% define imports
 import os
 import glob
@@ -81,33 +80,44 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(
 
 plt.rcParams['font.family'] = 'serif'
 plt.rcParams['font.serif'] = ['Times New Roman']
-# from torch.cuda.amp import GradScaler, autocast
+
+# --- Simulation constants ---
+DT = 1 / 19                         # time step in s
+XY_SCHLITZ = np.array((5, 1.2))     # entrance slit (target)
+MAX_STEPS = 800                     # maximum number of simulated time steps
+WALL_X_MIN, WALL_X_MAX = 5.7, 5.72  # fish stop swimming in this strip ...
+WALL_Y_MAX = 1.1                    # ... if y is below this value
+RUN_NAME = 'uvUk'
 
 # Check if a GPU is available, and if so, use it; otherwise, use the CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+# --------------------------------------------------------------------------
+# Geometry and flow field helpers
+# --------------------------------------------------------------------------
 def read_geom_shp(path_geo_shp):
-    """ read shapefile of boundary object"""
-    shape = shapefile.Reader(path_geo_shp)
-    try:
-        poly = shape.shape(0).__geo_interface__
-    except Exception:
-        poly = shape.shape(1).__geo_interface__
+    """Reads a shapefile and returns the boundary coordinates and a shapely polygon."""
+    with shapefile.Reader(path_geo_shp) as shape_reader:
+        valid_shape = None
+        for shp in shape_reader.shapes():
+            if shp.shapeType != shapefile.NULL:
+                valid_shape = shp
+                break
+        if valid_shape is None:
+            raise ValueError("The shapefile contains only NULL geometries.")
+        poly = valid_shape.__geo_interface__
 
-    bounds_poly_x = [
-        poly["coordinates"][0][i][0]
-        for i in range(len(poly["coordinates"][0]))]
-
-    bounds_poly_y = [
-        poly["coordinates"][0][i][1]
-        for i in range(len(poly["coordinates"][0]))]
-
-    polygon_feature = Polygon(
-        [Point(x, y)
-         for x, y in zip(bounds_poly_x, bounds_poly_y)])
-
+    coords = poly["coordinates"][0]
+    bounds_poly_x = [c[0] for c in coords]
+    bounds_poly_y = [c[1] for c in coords]
+    polygon_feature = Polygon(zip(bounds_poly_x, bounds_poly_y))
     return bounds_poly_x, bounds_poly_y, polygon_feature
+
 
 
 def read_2d_flow_field(path_flow_field):
@@ -151,15 +161,17 @@ def update_pos(xy0, us1, uf1, timestep=1/19):
 
     Returns
     -------
-    xy1 : new x or y postion
-        in m
+    new x or y postion in m
 
     """
-    xy1 = xy0 + (us1 + uf1)*(timestep)
-    return xy1
+    return xy0 + (us1 + uf1)*(timestep)
 
 def check_point_in_poly(xf, yf, poly_shape):
     return poly_shape.contains(Point(xf, yf))
+
+def find_nearest_cfd_cell(xy_grid_cfd, xy_grid_fish, k=1):
+    _, id_nearest_cfd_grid = xy_grid_cfd.query(xy_grid_fish, k=k)
+    return id_nearest_cfd_grid
 
 
 def fish_crosses_poly(xf_old, yf_old, xf_new, yf_new, poly_shape):
@@ -168,369 +180,282 @@ def fish_crosses_poly(xf_old, yf_old, xf_new, yf_new, poly_shape):
     return poly_shape.crosses(fish_line_str)
 
 #% 
-def get_input(xy_fish_start, xy_schlitz,
-              in_df_flow_field,
-              xy_grid_tree,
-              start_u,
-              start_v,
-              device):
-    
-    dist_to_Target_all = []
-    for _i in range(len(xy_fish_start)):
-        xy_ = xy_fish_start[_i]
-        dist_to_target = dst.euclidean(xy_, xy_schlitz)
-        dist_to_Target_all.append(dist_to_target)
-        
-    # find nearest CFD cell
-    id_nearest_cfd_grid = find_nearest_cfd_cell(
-            xy_grid_tree, xy_fish_start)
-        
-    cfd_flow_vals_start = in_df_flow_field.iloc[
-            id_nearest_cfd_grid.ravel(), :]
-        
-    # get flow values
-    u_flow_start = cfd_flow_vals_start.loc[:, 'U:0'].values
-    v_flow_start = cfd_flow_vals_start.loc[:, 'U:1'].values
-    U_mag_start = np.sqrt(u_flow_start**2 + v_flow_start**2)
-    k_start = cfd_flow_vals_start.loc[:, 'k'].values + cfd_flow_vals_start.loc[:, 'resolvedTKE'].values
-    
-    data_array = np.zeros(shape=(len(xy_fish_start), 6))
-    
-    data_array[:, 0] = u_flow_start
-    data_array[:, 1] = v_flow_start
-    data_array[:, 2] = U_mag_start
-    data_array[:, 3] = k_start
-    # data_array[:, 2] = dist_to_Target_all
+def get_input(xy_fish, in_df_flow_field, xy_grid_tree, start_u, start_v):
+    """
+    Builds the raw (unnormalized) LSTM input for all agents:
+    [U:0, U:1, |U|, k, u_swim(t-1), v_swim(t-1)]
+    """
+    id_nearest_cfd_grid = find_nearest_cfd_cell(xy_grid_tree, xy_fish)
+    cfd_vals = in_df_flow_field.iloc[id_nearest_cfd_grid.ravel(), :]
+
+    u_flow = cfd_vals.loc[:, 'U:0'].values
+    v_flow = cfd_vals.loc[:, 'U:1'].values
+    U_mag = np.sqrt(u_flow ** 2 + v_flow ** 2)
+    k = cfd_vals.loc[:, 'k'].values + cfd_vals.loc[:, 'resolvedTKE'].values
+
+    data_array = np.zeros(shape=(len(xy_fish), 6))
+    data_array[:, 0] = u_flow
+    data_array[:, 1] = v_flow
+    data_array[:, 2] = U_mag
+    data_array[:, 3] = k
     data_array[:, 4] = start_u
     data_array[:, 5] = start_v
-    
-    model_input = torch.tensor(
-        data_array, dtype=torch.float32).to(device)
-    
-    return model_input
+    return data_array
+
+def prune_hidden_state(model, keep_idx):
+    """
+    Removes the LSTM states of agents that left the simulation zone.
+    Without this, the state batch size no longer matches the number of agents.
+    """
+    idx = torch.as_tensor(keep_idx, dtype=torch.long, device=model.hidden_state.device)
+    model.hidden_state = model.hidden_state[:, idx, :].contiguous()
+    model.cell_state = model.cell_state[:, idx, :].contiguous()
 
 
-# --- Plotting Functions ---
 
-def plot_static_tracks(df_xtracks, df_ytracks, df_uswim, df_vswim, in_df_flow_field, 
+
+# Plotting
+# --------------------------------------------------------------------------
+def plot_static_tracks(df_xtracks, df_ytracks, in_df_flow_field,
                        bounds_poly_x, bounds_poly_y, out_path, run_name):
-    """
-    Reproduces the Matplotlib static plot from the original script, 
-    including the track extrapolation logic.
-    """
-    logging.info('----------Plotting Static Tracks------------')
-    
-    # Uswim = np.sqrt(df_uswim**2 + df_vswim**2)
+    """Static map of simulated tracks over the background flow speed."""
+    logging.info('Plotting static tracks')
     plt.ioff()
     fig = plt.figure(figsize=(7, 5), dpi=400)
     ax = fig.add_subplot(111)
-    
-    # Custom Colormap Logic
-    cmap = plt.get_cmap('viridis')
-    new_cmap = LinearSegmentedColormap.from_list("custom_viridis", cmap(np.linspace(0.15, 0.99, 256)))
-    bounds = [0, 0.2, 0.5, 0.75, 1, 1.25, 1.5, 1.75]
+
+    cmap = plt.get_cmap('Grays')
+    new_cmap = LinearSegmentedColormap.from_list(
+        "custom_grays", cmap(np.linspace(0.15, 0.99, 256)))
+    bounds = [0, 0.2, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2.0]
     norm = BoundaryNorm(bounds, new_cmap.N)
-    
-    # Background Flow Scatter
+
     im = ax.scatter(
         in_df_flow_field.loc[:, 'Points:0'].astype(float),
         in_df_flow_field.loc[:, 'Points:1'].astype(float),
-        c=np.sqrt(in_df_flow_field.loc[:, 'UMean:0'].astype(float)**2 +
-                  in_df_flow_field.loc[:, 'UMean:1'].astype(float)**2),
-        cmap=new_cmap, marker=',', s=0.6, alpha=0.99, norm=norm
-    )
-    
-    pass_track = 0
-    
-    # Iterate through tracks
-    for ixid, _id in enumerate(df_xtracks.columns):
-        if len(df_xtracks.loc[:, _id].dropna(how='all')) > 10:
-            xplot = df_xtracks.loc[:, _id].dropna(how='all')
-            yplot = df_ytracks.loc[:, _id].dropna(how='all')
-            
-            # Logic: specific geometry check to extend tracks artificially (from original code)
-            if min(xplot[-2:]) < 5.8 and min(yplot[-2:] > 1) and max(yplot[-2:] < 1.2):
-                pass_track += 1
-                new_x_vals = [_x for _x in xplot]
-                new_y_vals = [_y for _y in yplot]
-                
-                # Extrapolate
-                for i in range(2):
-                    dx = 5. - float(new_x_vals[-1])
-                    dy = 1.15 - float(new_y_vals[-1])
-                    distance = np.sqrt(dx**2 + dy**2)
-                    step_size = 0.05
-                    new_x = new_x_vals[-1] + (dx / distance) * step_size
-                    new_y = new_y_vals[-1] + (dy / distance) * step_size
-                    new_x_vals.append(new_x)
-                    new_y_vals.append(new_y)
-                
-                xplot = new_x_vals
-                yplot = new_y_vals
-                ax.plot(xplot, yplot, alpha=0.85, linewidth=0.5, markersize=0.4, marker='.')
-            
-            # Other conditions for plotting
-            elif min(yplot) > 0.5 and max(xplot) > 6 and max(yplot) < 1.5:
-                ax.plot(xplot, yplot, alpha=0.85, linewidth=0.5, markersize=0.4, marker='.')
-            elif max(yplot) > 1.5:
-                # Slight trim
-                xplot = df_xtracks.loc[:, _id].dropna(how='all')[:-1]
-                yplot = df_ytracks.loc[:, _id].dropna(how='all')[:-1]
-                ax.plot(xplot, yplot, alpha=0.85, linewidth=0.5, markersize=0.4, marker='.')
+        c=np.sqrt(in_df_flow_field.loc[:, 'UMean:0'].astype(float) ** 2 +
+                  in_df_flow_field.loc[:, 'UMean:1'].astype(float) ** 2),
+        cmap=new_cmap, marker=',', s=0.6, alpha=0.99, norm=norm)
+
+    n_pass = 0
+    for _id in df_xtracks.columns:
+        xplot = df_xtracks[_id].dropna().values
+        yplot = df_ytracks[_id].dropna().values
+        if len(xplot) <= 10:
+            continue
+
+        if min(xplot[-2:]) < 5.8 and min(yplot[-2:]) > 1 and max(yplot[-2:]) < 1.2:
+            # Tracks that reach the slit area are extended towards the slit
+            n_pass += 1
+            new_x, new_y = list(xplot), list(yplot)
+            for _ in range(2):
+                dx = 5. - float(new_x[-1])
+                dy = 1.15 - float(new_y[-1])
+                distance = np.sqrt(dx ** 2 + dy ** 2)
+                step_size = 0.05
+                new_x.append(new_x[-1] + (dx / distance) * step_size)
+                new_y.append(new_y[-1] + (dy / distance) * step_size)
+            xplot, yplot = np.array(new_x), np.array(new_y)
+        elif min(yplot) > 0.5 and max(xplot) > 6 and max(yplot) < 1.5:
+            pass
+        elif max(yplot) > 1.5:
+            xplot, yplot = xplot[:-1], yplot[:-1]
+        else:
+            continue
+
+        ax.plot(xplot, yplot, alpha=0.85, linewidth=0.5, markersize=0.4, marker='.')
 
     ax.plot(bounds_poly_x, bounds_poly_y, color='k', alpha=0.7)
-    
     cbar = plt.colorbar(im, ticks=bounds, pad=0.02, shrink=0.5, orientation='vertical')
     cbar.solids.set_alpha(1)
     cbar.ax.tick_params(labelsize=8)
-    cbar.set_label(r'$\text{Average flow velocity } \text{ [m s}^{-1}]$', size=8)
-    
+    cbar.set_label(r'Average flow velocity [m s$^{-1}$]', size=8)
     ax.set_xlabel('x [m]')
     ax.set_ylabel('y [m]')
     ax.set_xlim([5.3, 10])
     ax.set_ylim([0, 2.5])
     ax.grid(alpha=0.5)
     ax.set_aspect('equal')
-    
-    print(f"Pass track count: {pass_track}")
-    out_file = out_path / f'tracks_{run_name}_isa.png'
+
+    logging.info(f"Tracks counted as passing: {n_pass}")
+    out_file = out_path / f'tracks_{run_name}_static.png'
     plt.savefig(out_file, bbox_inches='tight')
     plt.close('all')
     logging.info(f"Saved static plot to {out_file}")
 
 
-
-# --- Main Logic ---
-
+# Main
+# --------------------------------------------------------------------------
 def main():
-    
-    # --- PATH DEFINITIONS ---
+    # --- Paths ---
     main_proj_path = Path(r"")
-    out_path = main_proj_path / r"results_test"
+    out_path = main_proj_path / "results_test"
     out_path.mkdir(parents=True, exist_ok=True)
-    
-    path_shp = (main_proj_path / r"data\Geometry\Rhinne_2D_Einstieg.shp")
-    path_shp_sim = (main_proj_path / r"data\Geometry\simulation_poly.shp")
-    
-    path_df_flow_field = (main_proj_path / r"data\2D_cut_0.265_DDES.csv")
-    path_ddes = main_proj_path / r"data\DDES_fields"
-    path_norm = main_proj_path / r'data\norm_ELAM_input.csv'
-    model_path = main_proj_path / r'results/lstm_seq_model__uvUk_rans.pt'
-    
-    path_obsv_tracks= main_proj_path / (r"data\Tracks_Versuche_A_mit_CFD.csv")
+
+    path_shp = main_proj_path / "data" / "Geometry" / "Rhinne_2D_Einstieg.shp"
+    path_shp_sim = main_proj_path / "data" / "Geometry" / "simulation_poly.shp"
+    path_df_flow_field = main_proj_path / "data" / "2D_cut_0.265_DDES.csv"
+    path_ddes = main_proj_path / "data" / "DDES_fields"
+    path_norm = main_proj_path / "data" / "norm_ELAM_input.csv"
+    path_obsv_tracks = main_proj_path / "data" / "Tracks_Versuche_A_mit_CFD.csv"
+    model_path = main_proj_path / "results" / "lstm_seq_model__uvUk.pt"
+
+    for p in [path_shp, path_shp_sim, path_df_flow_field, path_ddes,
+              path_norm, path_obsv_tracks, model_path]:
+        if not p.exists():
+            raise FileNotFoundError(f"Required input not found: {p}")
 
     logging.info(f"**** Started on {time.asctime()} ****")
     start_timer = timeit.default_timer()
-
-    # Hardware check
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     logging.info(f"Device: {device}")
+    set_seed(0)
 
-    # --- Load observed Data to get initial agent positions---
+    # --- Initial agent positions from observations ---
+    data_df_obsv = pd.read_csv(path_obsv_tracks, sep=';', index_col=0)
+    xy_current = np.array([
+        data_df_obsv.iloc[np.where(data_df_obsv.id == _id)[0][0], :]
+        .loc[['x', 'y']].values.flatten().astype(float)
+        for _id in data_df_obsv.id.unique()])
+    num_agents = len(xy_current)
 
-    data_df_obsv = pd.read_csv(path_obsv_tracks, sep=';', index_col=0, engine='c')
-    start_xy_obsv = np.array([
-        data_df_obsv.iloc[np.where(data_df_obsv.id==_id)[0][0],:].loc[['x', 'y']].values.flatten().astype('float')
-        for _id in data_df_obsv.id.unique()
-    ])
-
-    # 2. Normalization Data (make sure same as input features)
+    # --- Normalization constants (rows must match the 6 LSTM inputs) ---
     norm_df = pd.read_csv(path_norm, sep=';', index_col=0)
     norm_vals = norm_df.loc[['UMean:0', 'UMean:1', 'U_mag', 'kMean', 'u_swim', 'v_swim'], :]
+    in_mean = norm_vals.loc[:, 'mean'].values
+    in_std = norm_vals.loc[:, 'std'].values
+    swim_mean = norm_vals.loc[['u_swim', 'v_swim'], 'mean'].values
+    swim_std = norm_vals.loc[['u_swim', 'v_swim'], 'std'].values
 
-    # 3. Model
+    # --- Model (evaluation mode: no dropout) ---
     model = torch.jit.load(model_path, map_location=device)
     model.eval()
 
-    # 4. Geometry
-    bounds_poly_x, bounds_poly_y, polygon_feature = read_geom_shp(path_shp)
+    # --- Geometry and static flow field ---
+    bounds_poly_x, bounds_poly_y, _ = read_geom_shp(path_shp)
     _, _, polygon_feature_sim = read_geom_shp(path_shp_sim)
+    in_df_flow_field_static, _ = read_2d_flow_field(path_df_flow_field)
 
-    # 5. Initial Flow Field (for Static Plot mostly)
-    in_df_flow_field_static, xy_grid_tree_static = read_2d_flow_field(path_flow_field=path_df_flow_field)
+    # --- DDES time steps: the sequence is repeated once, as in the original runs ---
+    ddes_files = sorted(p.name for p in path_ddes.glob('*.gzip'))
+    logging.info(f"Found {len(ddes_files)} DDES files.")
+    flow_sequence = ddes_files + ddes_files
+    n_steps = min(MAX_STEPS, len(flow_sequence))
 
-    # 6. DDES Files if available read them for example 10 fields
-    os.chdir(path_ddes)
-    all_ddes_files = np.sort(glob.glob('*.gzip'))
-    logging.info(f"Found {len(all_ddes_files)} DDES files.")
+    # --- Output tables (rows = time steps, columns = agents) ---
+    agent_names = [f'fish_id_{i}' for i in range(num_agents)]
 
-    # --- Simulation Setup ---
-    # input_size = 6
-    # dt = 1/19
-    xy_schlitz = np.array((5, 1.2))
-    
-    num_steps = max(100, len(all_ddes_files)) # generate 100 time steps at least
-    
-    # Initialization
-    num_agents = len(start_xy_obsv)
-    
-    df_generated_xtracks = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
-    df_generated_ytracks = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
-    df_generated_uflow = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
-    df_generated_vflow = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
-    df_generated_uswim = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
-    df_generated_vswim = pd.DataFrame(index=range(num_steps+1), columns=[f'fish_id_{i}' for i in range(num_agents)], data=np.nan)
+    def empty_table():
+        return pd.DataFrame(index=range(MAX_STEPS + 1), columns=agent_names, data=np.nan)
 
-    df_generated_xtracks.iloc[0,:] = start_xy_obsv[:, 0]
-    df_generated_ytracks.iloc[0,:] = start_xy_obsv[:, 1]
+    df_x, df_y = empty_table(), empty_table()
+    df_uflow, df_vflow = empty_table(), empty_table()
+    df_uswim, df_vswim = empty_table(), empty_table()
 
-    start_u = [random.uniform(-2., 0.) for _ in range(num_agents)]
-    start_v = [random.uniform(0, 2) for _ in range(num_agents)]
-    
-    ix_cols_consider = df_generated_xtracks.columns
-    repeat_flow = np.concatenate([all_ddes_files, all_ddes_files]) 
-    
-    # Ensure repeat_flow has at least 500 values, concatenating as needed.
-    # this is only needed if too few DDES fields are available
-    # min_length = 1000
-    # if len(all_ddes_files) > 0:
-    #     n_repeats = int(np.ceil(min_length / len(all_ddes_files)))
-    #     repeat_flow = np.concatenate([all_ddes_files] * n_repeats)
-    # else:
-    #     repeat_flow = np.array([])
-    #     logging.warning("No DDES files found to repeat.")
-    
+    df_x.iloc[0, :] = xy_current[:, 0]
+    df_y.iloc[0, :] = xy_current[:, 1]
 
-    #%% --- Simulation Loop ---
-    
+    # Initial swimming velocities (random start values, as in the original runs)
+    start_u = np.array([random.uniform(-2., 0.) for _ in range(num_agents)])
+    start_v = np.array([random.uniform(0., 2.) for _ in range(num_agents)])
+
+    ix_cols = np.array(agent_names)   # labels of agents that are still active
+
+    # --- Simulation loop ---
     with torch.no_grad():
-        for ix, in_t_flow_field_name in enumerate(repeat_flow):
-            if ix > 0 and os.path.exists(in_t_flow_field_name) and len(ix_cols_consider) > 1 and ix < 500: 
-                # ix < 500 limit from original
-                
-                print(f'Step {ix}, Active agents: {len(ix_cols_consider)}')
-                
-                in_df_flow_field = pd.read_parquet(in_t_flow_field_name)
-                
-                # Rebuild Tree (As per original logic, though inefficient)
-                xy_points = np.c_[in_df_flow_field.loc[:, 'Points:0'], in_df_flow_field.loc[:, 'Points:1']]
-                xy_grid_tree = KDTree(xy_points)
+        for ix in range(1, n_steps):
+            if len(ix_cols) <= 1:
+                logging.info("Stopping: fewer than two active agents.")
+                break
 
-                in_df_flow_field.loc[:, 'Umag'] = np.sqrt(
-                    in_df_flow_field.loc[:, 'U:0']**2 +
-                    in_df_flow_field.loc[:, 'U:1']**2 +
-                    in_df_flow_field.loc[:, 'U:2']**2
-                )
-                # Prepare Input
-                current_input = get_input(
-                    xy_fish_start=start_xy_obsv,
-                    xy_schlitz=xy_schlitz,
-                    in_df_flow_field=in_df_flow_field,
-                    xy_grid_tree=xy_grid_tree,
-                    start_u=start_u,
-                    start_v=start_v,
-                    device=device
-                )
+            flow_file = path_ddes / flow_sequence[ix]
+            if not flow_file.exists():
+                logging.info(f"Stopping: flow file not found: {flow_file.name}")
+                break
 
-                # Standardize
-                current_input = torch.tensor(
-                    (current_input.cpu().numpy() - norm_vals.loc[:, 'mean'].values) / 
-                    (norm_vals.loc[:, 'std'].values),
-                    dtype=torch.float32).to(device)
-                
-                # Predict 
-                # model.train() # to include randomness dropout
-                output, _ = model(current_input.unsqueeze(1)) 
-                output = output.cpu().numpy().squeeze(1)
+            logging.info(f"Step {ix}, active agents: {len(ix_cols)}")
+            in_df_flow_field = pd.read_parquet(flow_file)
+            xy_grid_tree = KDTree(np.c_[in_df_flow_field.loc[:, 'Points:0'],
+                                        in_df_flow_field.loc[:, 'Points:1']])
 
-                # De-standardize output
-                output = (output * norm_vals.loc[['u_swim', 'v_swim'], 'std'].values) + norm_vals.loc[['u_swim', 'v_swim'], 'mean'].values
-                u_swim, v_swim = output[:, 0], output[:, 1]
+            # --- Model input (raw, then standardized) ---
+            raw_input = get_input(xy_current, in_df_flow_field, xy_grid_tree,
+                                  start_u, start_v)
+            model_input = torch.tensor((raw_input - in_mean) / in_std,
+                                       dtype=torch.float32, device=device)
 
-                # Previous positions
-                x_fish = df_generated_xtracks.loc[ix - 1, ix_cols_consider].values
-                y_fish = df_generated_ytracks.loc[ix - 1, ix_cols_consider].values
+            # --- Predict swimming velocity ---
+            # The state is reset only on the first step; later steps continue
+            # the state of the active agents.
+            output, _ = model(model_input.unsqueeze(1), reset_hidden=(ix == 1))
+            output = output.squeeze(1).cpu().numpy()
+            output = output * swim_std + swim_mean
+            u_swim, v_swim = output[:, 0].copy(), output[:, 1].copy()
 
-                # Get Flow for recording
-                u_flow_norm = current_input[:, 0].cpu().numpy()
-                v_flow_norm = current_input[:, 1].cpu().numpy()
-                
-                u_flow_orig = (u_flow_norm * norm_vals.loc[['UMean:0'], 'std'].values) + norm_vals.loc[['UMean:0'], 'mean'].values
-                v_flow_orig = (v_flow_norm * norm_vals.loc[['UMean:1'], 'std'].values) + norm_vals.loc[['UMean:1'], 'mean'].values
+            # --- Previous positions and flow velocities ---
+            x_prev = df_x.loc[ix - 1, ix_cols].values.astype(float)
+            y_prev = df_y.loc[ix - 1, ix_cols].values.astype(float)
+            u_flow = raw_input[:, 0]
+            v_flow = raw_input[:, 1]
 
-                # Apply Logic Constraints (Hardcoded in original)
-                for ii in range(len(u_swim)):
-                    if 5.7 <= x_fish[ii] <= 5.9 and y_fish[ii] < 1.0:
-                        u_swim[ii] = 0.0
+            # --- Wall rule: no horizontal swimming in the strip next to the wall ---
+            wall_mask = ((x_prev >= WALL_X_MIN) & (x_prev <= WALL_X_MAX)
+                         & (y_prev < WALL_Y_MAX))
+            u_swim[wall_mask] = 0.0
 
-                # Update Position
-                new_x_fish = update_pos(xy0=x_fish, us1=u_swim, uf1=u_flow_orig.flatten()) # Ensure shape match
-                new_y_fish = update_pos(xy0=y_fish, us1=v_swim, uf1=v_flow_orig.flatten())
+            # --- New positions ---
+            new_x = update_pos(x_prev, u_swim, u_flow, DT)
+            new_y = update_pos(y_prev, v_swim, v_flow, DT)
 
-                # Store
-                df_generated_xtracks.loc[ix, ix_cols_consider] = new_x_fish
-                df_generated_ytracks.loc[ix, ix_cols_consider] = new_y_fish
-                df_generated_uswim.loc[ix-1, ix_cols_consider] = u_swim
-                df_generated_vswim.loc[ix-1, ix_cols_consider] = v_swim
-                df_generated_uflow.loc[ix-1, ix_cols_consider] = u_flow_orig.flatten()
-                df_generated_vflow.loc[ix-1, ix_cols_consider] = v_flow_orig.flatten()
+            df_x.loc[ix, ix_cols] = new_x
+            df_y.loc[ix, ix_cols] = new_y
+            df_uswim.loc[ix - 1, ix_cols] = u_swim
+            df_vswim.loc[ix - 1, ix_cols] = v_swim
+            df_uflow.loc[ix - 1, ix_cols] = u_flow
+            df_vflow.loc[ix - 1, ix_cols] = v_flow
 
-                # Remove Agents leaving simulation polygon
-                idx_remove = []
-                agent_labels = list(ix_cols_consider)
-                
-                for i, (xf, yf) in enumerate(zip(new_x_fish, new_y_fish)):
-                    if not polygon_feature_sim.contains(Point([xf, yf])):
-                        idx_remove.append(agent_labels[i])
+            # --- Remove agents that leave the simulation zone ---
+            keep = np.array([polygon_feature_sim.contains(Point(xf, yf))
+                             for xf, yf in zip(new_x, new_y)], dtype=bool)
 
-                active_columns = df_generated_xtracks.loc[ix, :].dropna().index
-                ix_keep = [_ix for _ix in active_columns if _ix not in idx_remove]
+            if not keep.all():
+                prune_hidden_state(model, np.where(keep)[0])
 
-                # Prepare for next step
-                new_x_fish = df_generated_xtracks.loc[ix, ix_keep].dropna().values
-                new_y_fish = df_generated_ytracks.loc[ix, ix_keep].dropna().values
-                u_swim = df_generated_uswim.loc[ix-1, ix_keep].dropna().values
-                v_swim = df_generated_vswim.loc[ix-1, ix_keep].dropna().values
+            ix_cols = ix_cols[keep]
+            xy_current = np.stack([new_x[keep], new_y[keep]], axis=1)
+            start_u = u_swim[keep]
+            start_v = v_swim[keep]
 
-                ix_cols_consider = ix_keep
-                start_xy_obsv = np.stack([new_x_fish, new_y_fish], axis=1)
-                start_u = u_swim
-                start_v = v_swim
+    # --- Post-processing: plot and export ---
+    logging.info("Simulation finished. Saving results.")
+    plot_static_tracks(df_x, df_y, in_df_flow_field_static,
+                       bounds_poly_x, bounds_poly_y, out_path, RUN_NAME)
 
-    #%% --- Post-Processing / Plotting ---
-    print('Done simulation plotting and saving results')
-    run_name = "uvU_rans_test"
+    def melt_variable(df, var_name):
+        return df.reset_index().melt(id_vars='index', var_name='fish_id', value_name=var_name)
 
-    # 1. Static Tracks Plot
-    plot_static_tracks(df_generated_xtracks, df_generated_ytracks, 
-                       df_generated_uswim, df_generated_vswim,
-                       in_df_flow_field_static, bounds_poly_x, bounds_poly_y,
-                       out_path, run_name)
-
-    # 2. CSV Export
-    logging.info("Preparing data for export...")
     try:
-        def melt_variable(df, var_name):
-            return df.reset_index().melt(id_vars='index', var_name='fish_id', value_name=var_name)
-        
-        x_long = melt_variable(df_generated_xtracks.dropna(how='all', axis=0), 'x')
-        y_long = melt_variable(df_generated_ytracks.dropna(how='all', axis=0), 'y')
-        uswim_long = melt_variable(df_generated_uswim.dropna(how='all', axis=0), 'u_swim')
-        vswim_long = melt_variable(df_generated_vswim.dropna(how='all', axis=0), 'v_swim')
-        uflow_long = melt_variable(df_generated_uflow.dropna(how='all', axis=0), 'u_flow')
-        vflow_long = melt_variable(df_generated_vflow.dropna(how='all', axis=0), 'v_flow')
-        
-        track_data = (
-            x_long
-            .merge(y_long, on=['index', 'fish_id'])
-            .merge(uswim_long, on=['index', 'fish_id'])
-            .merge(vswim_long, on=['index', 'fish_id'])
-            .merge(uflow_long, on=['index', 'fish_id'])
-            .merge(vflow_long, on=['index', 'fish_id'])
-            .rename(columns={'index': 'time'})
-        )
-        
-        csv_out = out_path / f'sim_tracks_{run_name}.csv'
+        tables = [
+            melt_variable(df_x.dropna(how='all', axis=0), 'x'),
+            melt_variable(df_y.dropna(how='all', axis=0), 'y'),
+            melt_variable(df_uswim.dropna(how='all', axis=0), 'u_swim'),
+            melt_variable(df_vswim.dropna(how='all', axis=0), 'v_swim'),
+            melt_variable(df_uflow.dropna(how='all', axis=0), 'u_flow'),
+            melt_variable(df_vflow.dropna(how='all', axis=0), 'v_flow'),
+        ]
+        track_data = tables[0]
+        for t in tables[1:]:
+            track_data = track_data.merge(t, on=['index', 'fish_id'])
+        track_data = track_data.rename(columns={'index': 'time'})
+
+        csv_out = out_path / f'sim_tracks_{RUN_NAME}.csv'
         track_data.to_csv(csv_out, sep=';')
         logging.info(f"Saved tracks CSV to {csv_out}")
-        
     except Exception as e:
         logging.error(f"Failed during CSV export: {e}")
 
     logging.info(f"Finished. Runtime: {timeit.default_timer() - start_timer:.2f}s")
 
+
 if __name__ == '__main__':
     main()
-# =============================================================================
-
 
