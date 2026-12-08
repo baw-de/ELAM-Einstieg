@@ -29,8 +29,6 @@ $$xy_{t+1} = xy_t + (V_{swim} + V_{flow}) \times \Delta t$$
 ├── Train_ELAM_LSTM.py   # Main training script
 ├── Apply_ELAM_LSTM.py   # Main running script
 ├── requirements.txt     # Python dependencies
-├── data/                # Data directory (must be created by user)
-│   └── Tracks_Versuche_A_mit_CFD.csv # Fish tracking data
 └── results/             # Output directory (automatically created)
 
 ## Requirements
