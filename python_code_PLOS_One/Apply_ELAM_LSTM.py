@@ -1,61 +1,51 @@
-# !/usr/bin/env python.
+# !/usr/bin/env python
 # -*- coding: utf-8 -*-
 """
+Name: Apply_ELAM_LSTM (Fish Behavior Simulation, NetCDF input)
 
-Name: 
-    Apply_ELAM_LSTM (Fish Behavior Simulation)
-
-Purpose:
-    To simulate individual fish movement trajectories within a 2D hydraulic 
-    environment. The code integrates Eulerian flow data (CFD) with a Lagrangian 
-    agent-based approach, using a pre-trained Long Short-Term Memory (LSTM) 
-    neural network to predict fish swimming responses to local velocity 
-    and turbulence (k).
+Purpose: To simulate individual fish movement trajectories within a 2D hydraulic
+environment. The code combines Eulerian flow data (CFD, DDES snapshots) with a
+Lagrangian agent-based approach, using a pre-trained LSTM network to predict the
+fish swimming response to local velocity and turbulence (k).
 
 Parameters
 ----------
-- Flow Field Data: DDES (Delayed Detached Eddy Simulation) snapshots in .csv 
-  or .parquet format containing spatial coordinates, velocity (U, V), and turbulence (k).
-- Boundary Geometry: ESRI Shapefiles (.shp) defining physical constraints 
-  and the valid simulation zone.
-- Initial Positions: A behavior CSV containing starting (x, y) coordinates 
-  derived from experimental observations.
-- Normalization Constants: Mean and standard deviation values used to scale 
-  hydraulic inputs for the LSTM model.
-- LSTM Model: A JIT-compiled PyTorch model (.pt) representing the learned 
-  behavioral rules.
+- CFD flow fields: one NetCDF file (read with xarray) with all CFD time steps.
+  Expected layout (names are set in the CONFIGURATION block):
+    dimensions : file (one entry per CFD time step), point (one entry per CFD cell),
+                 component (stored quantities)
+    coordinates: Points_0, Points_1 with dims (point,)  -> static grid
+                 component labels, e.g. U_0, U_1, U_2, kTotal
+    data       : one variable with dims (file, point, component)
+- Boundary geometry: ESRI shapefiles defining the channel and the simulation zone.
+- Initial positions: observed start positions (x, y) from the experiment.
+- Normalization constants: mean and std used to scale the LSTM inputs and outputs.
+- LSTM model: a JIT-compiled PyTorch model (.pt) trained with Train_ELAM_LSTM.py.
 
 Returns
 -------
 - Trajectory data: CSV with positions, swimming velocities and flow velocities per agent.
 - Visualization: static map of the simulated tracks.
 
-
 License
 -------
-This program is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+This program is free software: you can redistribute it and/or modify it under the terms
+of the GNU General Public License as published by the Free Software Foundation, either
+version 3 of the License, or (at your option) any later version. See the LICENSE file
+in the repository root.
 
-This program is distributed in the hope that it will be useful,
-but WITHOUT ANY WARRANTY; without even the implied warranty of
-MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
-GNU General Public License for more details.
-
-You should have received a copy of the GNU General Public License
-along with this program. If not, see <https://www.gnu.org/licenses/>.
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 Author: Abbas El Hachem
 Institution: Bundesanstalt für Wasserbau | BAW
 Copyright: (c) 2025, Bundesanstalt für Wasserbau | BAW
 """
-__version__ = 0.1
-__last_update__ = '07.12.2026'
+
+__version__ = 0.3
 
 # %% define imports
 import os
-import glob
 import time
 import timeit
 import random
@@ -67,27 +57,55 @@ import numpy as np
 import pandas as pd
 import shapefile
 import torch
-from scipy.spatial import KDTree, distance as dst
-from shapely.geometry import Point, Polygon, LineString
-
+import xarray as xr
+from scipy.spatial import KDTree
+from shapely.geometry import Point, Polygon
 import matplotlib.pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap, BoundaryNorm
 
-
-# Settings
 warnings.filterwarnings('ignore')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 plt.rcParams['font.family'] = 'serif'
 plt.rcParams['font.serif'] = ['Times New Roman']
 
+# ==========================================================================
+# CONFIGURATION
+# ==========================================================================
 # --- Simulation constants ---
 DT = 1 / 19                         # time step in s
-XY_SCHLITZ = np.array((5, 1.2))     # entrance slit (target)
 MAX_STEPS = 800                     # maximum number of simulated time steps
 WALL_X_MIN, WALL_X_MAX = 5.7, 5.72  # fish stop swimming in this strip ...
 WALL_Y_MAX = 1.1                    # ... if y is below this value
 RUN_NAME = 'uvUk'
+N_CYCLES = 2                        # the CFD time steps are run this many times in sequence
+
+# --- CFD NetCDF layout (names as they appear in the file) ---
+FILE_DIM = 'file'                   # one entry per CFD time step
+POINT_DIM = 'point'                 # one entry per CFD cell
+COMPONENT_DIM = 'component'         # labels of the stored quantities
+VAR_X = 'Points_0'                  # grid coordinates, dims (point,)
+VAR_Y = 'Points_1'
+DATA_VAR = 'fields'                # data variable with dims (file, point, component); None = detect automatically
+COMP_UX = 'U_0'                     # component labels (values of the component coordinate)
+COMP_UY = 'U_1'
+COMP_K = 'kTotal'                   # total turbulent kinetic energy (already includes resolved part)
+
+# --- Normalization constants (mean and std of the LSTM inputs and outputs) ---
+# Order of the 6 LSTM inputs: UMean:0, UMean:1, U_mag, kMean, u_swim, v_swim.
+# The last two rows are the outputs (u_swim, v_swim).
+NORM_ORDER = ['UMean:0', 'UMean:1', 'U_mag', 'kMean', 'u_swim', 'v_swim']
+NORM_VALUES = {
+    'UMean:0': (-0.013331868234716842, 0.22513856390122164),
+    'UMean:1': (0.03935798207227059, 0.06764743943813228),
+    'U_mag': (0.12160745503043793, 0.2054311694034994),
+    'kMean': (0.004780271186110695, 0.01053750858793175),
+    'u_swim': (0.0526461416805979, 0.23799343995875546),
+    'v_swim': (-0.0243603765250498, 0.17109609932747838),
+}
+# Set to a path (e.g. "data/norm_ELAM_input.csv") to read the constants from a file
+# instead of using NORM_VALUES. Set to None to use the hard-coded values above.
+NORM_FILE = None
 
 # Check if a GPU is available, and if so, use it; otherwise, use the CPU
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -97,8 +115,10 @@ def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
+
 # --------------------------------------------------------------------------
-# Geometry and flow field helpers
+# Geometry and CFD helpers
 # --------------------------------------------------------------------------
 def read_geom_shp(path_geo_shp):
     """Reads a shapefile and returns the boundary coordinates and a shapely polygon."""
@@ -119,79 +139,117 @@ def read_geom_shp(path_geo_shp):
     return bounds_poly_x, bounds_poly_y, polygon_feature
 
 
+def decode_label(label):
+    return label.decode() if isinstance(label, bytes) else str(label)
 
-def read_2d_flow_field(path_flow_field):
+
+def find_data_var(ds):
+    """Returns the name of the data variable with dims (file, point, component)."""
+    if DATA_VAR is not None:
+        if DATA_VAR not in ds:
+            raise KeyError(f"Variable '{DATA_VAR}' not found in the NetCDF file.")
+        return DATA_VAR
+    wanted = {FILE_DIM, POINT_DIM, COMPONENT_DIM}
+    found = [name for name in ds.data_vars if wanted <= set(ds[name].dims)]
+    if len(found) != 1:
+        raise KeyError(
+            f"Expected exactly one variable with dims {sorted(wanted)}, found {found}. "
+            f"Set DATA_VAR in the configuration.")
+    return found[0]
+
+
+def load_cfd_netcdf(path_cfd):
     """
-
-
-    Returns
-    -------
-    dataframe of 2d flow field.
-
+    Opens the NetCDF file with all CFD time steps and builds one KD-tree.
+    The grid is the same for every time step, so the tree is built once.
+    Returns: dataset, name of the data variable, component labels, KD-tree, number of time steps.
     """
-    in_df_flow_field = pd.read_csv(
-        path_flow_field, sep=',', index_col=None, engine='c')
-    # create a tree from CFD coordinates
-    xy_points = np.c_[in_df_flow_field.loc[:, 'Points:0'],
-                      in_df_flow_field.loc[:, 'Points:1']]
-    xy_grid_tree = KDTree(xy_points)
+    ds = xr.open_dataset(path_cfd)
 
-    return in_df_flow_field, xy_grid_tree
+    for name in [VAR_X, VAR_Y, COMPONENT_DIM]:
+        if name not in ds:
+            raise KeyError(f"'{name}' not found in {Path(path_cfd).name}")
+    if FILE_DIM not in ds.sizes:
+        raise KeyError(f"Dimension '{FILE_DIM}' not found in {Path(path_cfd).name}")
+    if FILE_DIM in ds[VAR_X].dims:
+        raise ValueError("Grid coordinates must not depend on time in this script.")
+
+    data_name = find_data_var(ds)
+    labels = [decode_label(c) for c in ds[COMPONENT_DIM].values]
+    for comp in [COMP_UX, COMP_UY, COMP_K]:
+        if comp not in labels:
+            raise KeyError(f"Component '{comp}' not found. Available: {labels}")
+
+    xy_points = np.c_[np.asarray(ds[VAR_X].values, dtype=float),
+                      np.asarray(ds[VAR_Y].values, dtype=float)]
+    n_time = int(ds.sizes[FILE_DIM])
+    return ds, data_name, labels, KDTree(xy_points), n_time
 
 
-def find_nearest_cfd_cell(xy_grid_cfd, xy_grid_fish, k=1):
-    dist_grid, id_nearest_cfd_grid = xy_grid_cfd.query(
-        xy_grid_fish, k=k)
-    
-    return id_nearest_cfd_grid
-
-
-def update_pos(xy0, us1, uf1, timestep=1/19):
+def load_normalization(path_norm=None):
     """
-    update position
-
-    Parameters
-    ----------
-    xy0 : x or y first position
-        in m.
-    us1 : uswim or vswim
-        in m/s
-    uf1 : uflow or vflow
-        m/x
-
-    Returns
-    -------
-    new x or y postion in m
-
+    Returns the mean and std of the 6 LSTM inputs (in NORM_ORDER).
+    Uses NORM_VALUES unless a normalization file path is given.
     """
-    return xy0 + (us1 + uf1)*(timestep)
+    if path_norm is None:
+        mean = np.array([NORM_VALUES[r][0] for r in NORM_ORDER], dtype=float)
+        std = np.array([NORM_VALUES[r][1] for r in NORM_ORDER], dtype=float)
+        logging.info("Normalization: hard-coded values (NORM_VALUES)")
+    else:
+        norm_df = pd.read_csv(path_norm, sep=';', index_col=0)
+        missing = [r for r in NORM_ORDER if r not in norm_df.index]
+        if missing:
+            raise KeyError(f"Rows missing in {Path(path_norm).name}: {missing}")
+        norm_rows = norm_df.loc[NORM_ORDER, :]
+        mean = norm_rows['mean'].values.astype(float)
+        std = norm_rows['std'].values.astype(float)
+        logging.info(f"Normalization: read from {path_norm}")
+    return mean, std
 
-def check_point_in_poly(xf, yf, poly_shape):
-    return poly_shape.contains(Point(xf, yf))
+
+def read_time_step(ds, data_name, labels, t):
+    """
+    Reads the flow quantities of one CFD time step (file index t).
+    The time step is read once; the columns are selected by component label.
+    """
+    block = np.asarray(
+        ds[data_name].isel({FILE_DIM: t}).transpose(POINT_DIM, COMPONENT_DIM).values,
+        dtype=float)
+
+    def column(comp):
+        return block[:, labels.index(comp)]
+
+    return {'U:0': column(COMP_UX), 'U:1': column(COMP_UY), 'k': column(COMP_K)}
+
+
+def read_background(ds, data_name, labels):
+    """Grid coordinates and flow speed of the first CFD time step (index 0)."""
+    x = np.asarray(ds[VAR_X].values, dtype=float)
+    y = np.asarray(ds[VAR_Y].values, dtype=float)
+    flow = read_time_step(ds, data_name, labels, 0)
+    return x, y, np.sqrt(flow['U:0'] ** 2 + flow['U:1'] ** 2)
+
 
 def find_nearest_cfd_cell(xy_grid_cfd, xy_grid_fish, k=1):
     _, id_nearest_cfd_grid = xy_grid_cfd.query(xy_grid_fish, k=k)
     return id_nearest_cfd_grid
 
 
-def fish_crosses_poly(xf_old, yf_old, xf_new, yf_new, poly_shape):
-    fish_line_str = LineString(
-        [Point(xf_old, yf_old), Point(xf_new, yf_new)])
-    return poly_shape.crosses(fish_line_str)
+def update_pos(xy0, us1, uf1, timestep=DT):
+    """New position = old position + (swimming velocity + flow velocity) * time step."""
+    return xy0 + (us1 + uf1) * timestep
 
-#% 
-def get_input(xy_fish, in_df_flow_field, xy_grid_tree, start_u, start_v):
+
+def get_input(xy_fish, flow, xy_grid_tree, start_u, start_v):
     """
     Builds the raw (unnormalized) LSTM input for all agents:
     [U:0, U:1, |U|, k, u_swim(t-1), v_swim(t-1)]
     """
-    id_nearest_cfd_grid = find_nearest_cfd_cell(xy_grid_tree, xy_fish)
-    cfd_vals = in_df_flow_field.iloc[id_nearest_cfd_grid.ravel(), :]
-
-    u_flow = cfd_vals.loc[:, 'U:0'].values
-    v_flow = cfd_vals.loc[:, 'U:1'].values
+    ids = find_nearest_cfd_cell(xy_grid_tree, xy_fish).ravel()
+    u_flow = flow['U:0'][ids]
+    v_flow = flow['U:1'][ids]
     U_mag = np.sqrt(u_flow ** 2 + v_flow ** 2)
-    k = cfd_vals.loc[:, 'k'].values + cfd_vals.loc[:, 'resolvedTKE'].values
+    k = flow['k'][ids]
 
     data_array = np.zeros(shape=(len(xy_fish), 6))
     data_array[:, 0] = u_flow
@@ -201,6 +259,7 @@ def get_input(xy_fish, in_df_flow_field, xy_grid_tree, start_u, start_v):
     data_array[:, 4] = start_u
     data_array[:, 5] = start_v
     return data_array
+
 
 def prune_hidden_state(model, keep_idx):
     """
@@ -212,13 +271,12 @@ def prune_hidden_state(model, keep_idx):
     model.cell_state = model.cell_state[:, idx, :].contiguous()
 
 
-
-
+# --------------------------------------------------------------------------
 # Plotting
 # --------------------------------------------------------------------------
-def plot_static_tracks(df_xtracks, df_ytracks, in_df_flow_field,
+def plot_static_tracks(df_xtracks, df_ytracks, bg_x, bg_y, bg_speed,
                        bounds_poly_x, bounds_poly_y, out_path, run_name):
-    """Static map of simulated tracks over the background flow speed."""
+    """Static map of simulated tracks over the first CFD time step (flow speed)."""
     logging.info('Plotting static tracks')
     plt.ioff()
     fig = plt.figure(figsize=(7, 5), dpi=400)
@@ -230,12 +288,8 @@ def plot_static_tracks(df_xtracks, df_ytracks, in_df_flow_field,
     bounds = [0, 0.2, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2.0]
     norm = BoundaryNorm(bounds, new_cmap.N)
 
-    im = ax.scatter(
-        in_df_flow_field.loc[:, 'Points:0'].astype(float),
-        in_df_flow_field.loc[:, 'Points:1'].astype(float),
-        c=np.sqrt(in_df_flow_field.loc[:, 'UMean:0'].astype(float) ** 2 +
-                  in_df_flow_field.loc[:, 'UMean:1'].astype(float) ** 2),
-        cmap=new_cmap, marker=',', s=0.6, alpha=0.99, norm=norm)
+    im = ax.scatter(bg_x, bg_y, c=bg_speed, cmap=new_cmap,
+                    marker=',', s=0.6, alpha=0.99, norm=norm)
 
     n_pass = 0
     for _id in df_xtracks.columns:
@@ -284,6 +338,7 @@ def plot_static_tracks(df_xtracks, df_ytracks, in_df_flow_field,
     logging.info(f"Saved static plot to {out_file}")
 
 
+# --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
 def main():
@@ -294,14 +349,13 @@ def main():
 
     path_shp = main_proj_path / "data" / "Geometry" / "Rhinne_2D_Einstieg.shp"
     path_shp_sim = main_proj_path / "data" / "Geometry" / "simulation_poly.shp"
-    path_df_flow_field = main_proj_path / "data" / "2D_cut_0.265_DDES.csv"
-    path_ddes = main_proj_path / "data" / "DDES_fields"
-    path_norm = main_proj_path / "data" / "norm_ELAM_input.csv"
+    path_cfd = main_proj_path / "data" / "cfd_flow_fields.nc"
     path_obsv_tracks = main_proj_path / "data" / "Tracks_Versuche_A_mit_CFD.csv"
-    model_path = main_proj_path / "results" / "lstm_seq_model__uvUk.pt"
+    model_path = main_proj_path / "results" / "lstm_seq_model_uvUk.pt"
+    path_norm = Path(NORM_FILE) if NORM_FILE is not None else None
 
-    for p in [path_shp, path_shp_sim, path_df_flow_field, path_ddes,
-              path_norm, path_obsv_tracks, model_path]:
+    for p in [path_shp, path_shp_sim, path_cfd, path_obsv_tracks, model_path] + (
+            [path_norm] if path_norm is not None else []):
         if not p.exists():
             raise FileNotFoundError(f"Required input not found: {p}")
 
@@ -318,28 +372,25 @@ def main():
         for _id in data_df_obsv.id.unique()])
     num_agents = len(xy_current)
 
-    # --- Normalization constants (rows must match the 6 LSTM inputs) ---
-    norm_df = pd.read_csv(path_norm, sep=';', index_col=0)
-    norm_vals = norm_df.loc[['UMean:0', 'UMean:1', 'U_mag', 'kMean', 'u_swim', 'v_swim'], :]
-    in_mean = norm_vals.loc[:, 'mean'].values
-    in_std = norm_vals.loc[:, 'std'].values
-    swim_mean = norm_vals.loc[['u_swim', 'v_swim'], 'mean'].values
-    swim_std = norm_vals.loc[['u_swim', 'v_swim'], 'std'].values
+    # --- Normalization constants (6 LSTM inputs; the last two are the outputs) ---
+    in_mean, in_std = load_normalization(path_norm)
+    swim_mean, swim_std = in_mean[4:], in_std[4:]
 
     # --- Model (evaluation mode: no dropout) ---
     model = torch.jit.load(model_path, map_location=device)
     model.eval()
 
-    # --- Geometry and static flow field ---
+    # --- Geometry ---
     bounds_poly_x, bounds_poly_y, _ = read_geom_shp(path_shp)
     _, _, polygon_feature_sim = read_geom_shp(path_shp_sim)
-    in_df_flow_field_static, _ = read_2d_flow_field(path_df_flow_field)
 
-    # --- DDES time steps: the sequence is repeated once, as in the original runs ---
-    ddes_files = sorted(p.name for p in path_ddes.glob('*.gzip'))
-    logging.info(f"Found {len(ddes_files)} DDES files.")
-    flow_sequence = ddes_files + ddes_files
-    n_steps = min(MAX_STEPS, len(flow_sequence))
+    # --- CFD time steps from the NetCDF file ---
+    ds, data_name, labels, xy_grid_tree, n_time = load_cfd_netcdf(path_cfd)
+    bg_x, bg_y, bg_speed = read_background(ds, data_name, labels)
+    logging.info(f"CFD file: {n_time} time steps, {len(bg_x)} grid points.")
+
+    # The CFD sequence is run N_CYCLES times, as in the original runs.
+    n_steps = min(MAX_STEPS, n_time * N_CYCLES)
 
     # --- Output tables (rows = time steps, columns = agents) ---
     agent_names = [f'fish_id_{i}' for i in range(num_agents)]
@@ -367,19 +418,12 @@ def main():
                 logging.info("Stopping: fewer than two active agents.")
                 break
 
-            flow_file = path_ddes / flow_sequence[ix]
-            if not flow_file.exists():
-                logging.info(f"Stopping: flow file not found: {flow_file.name}")
-                break
-
-            logging.info(f"Step {ix}, active agents: {len(ix_cols)}")
-            in_df_flow_field = pd.read_parquet(flow_file)
-            xy_grid_tree = KDTree(np.c_[in_df_flow_field.loc[:, 'Points:0'],
-                                        in_df_flow_field.loc[:, 'Points:1']])
+            t_idx = ix % n_time           # CFD time index for this simulation step
+            logging.info(f"Step {ix} (CFD time index {t_idx}), active agents: {len(ix_cols)}")
+            flow = read_time_step(ds, data_name, labels, t_idx)
 
             # --- Model input (raw, then standardized) ---
-            raw_input = get_input(xy_current, in_df_flow_field, xy_grid_tree,
-                                  start_u, start_v)
+            raw_input = get_input(xy_current, flow, xy_grid_tree, start_u, start_v)
             model_input = torch.tensor((raw_input - in_mean) / in_std,
                                        dtype=torch.float32, device=device)
 
@@ -425,9 +469,11 @@ def main():
             start_u = u_swim[keep]
             start_v = v_swim[keep]
 
+    ds.close()
+
     # --- Post-processing: plot and export ---
     logging.info("Simulation finished. Saving results.")
-    plot_static_tracks(df_x, df_y, in_df_flow_field_static,
+    plot_static_tracks(df_x, df_y, bg_x, bg_y, bg_speed,
                        bounds_poly_x, bounds_poly_y, out_path, RUN_NAME)
 
     def melt_variable(df, var_name):
