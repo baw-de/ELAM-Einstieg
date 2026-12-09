@@ -418,7 +418,7 @@ if __name__ == '__main__':
     out_path = main_proj_path / "results"
     out_path.mkdir(parents=True, exist_ok=True)
     
-    path_tracks = (data_path / r"Tracks_Versuche_A_mit_CFD.csv")
+    path_tracks = data_path / r"Tracks_Versuche_A_mit_CFD.csv"
 
     # --- Data Loading ---
     print(f"Loading data from: {data_path}")
@@ -458,179 +458,170 @@ if __name__ == '__main__':
     print(f"Features: {wanted_cols_np}, Targets: {wanted_cols_out}")
     
      # --- Data files to process (one run per file) ---
-    data_files = ["Tracks_Versuche_A_mit_CFD.csv"]
 
-    for data_file in data_files:
+    print(f"Loading data from: {path_tracks}")
+    print(f"Features: {wanted_cols_np}, Targets: {wanted_cols_out}")
 
-        path_tracks = data_path / data_file
-        if not path_tracks.exists():
-            raise FileNotFoundError(
-                f"Track file not found at {path_tracks}. Please check README for data setup.")
+    df_features_nonan = pd.read_csv(path_tracks, index_col=0, sep=';')
+    print('Track flow data description:\n', df_features_nonan.describe())
+    print('Columns:', list(df_features_nonan.columns))
 
-        save_acr = '_%s_%s' % (input_var, Path(data_file).stem)
-        print(f"Loading data from: {path_tracks}")
-        print(f"Features: {wanted_cols_np}, Targets: {wanted_cols_out}")
+    ix_wanted_cols = [np.where(df_features_nonan.columns == _i)[0][0]
+                      for _i in wanted_cols_np]
+    data_df_out = df_features_nonan.loc[:, wanted_cols_out]
+    track_ids = df_features_nonan.loc[:, 'id']
 
-        df_features_nonan = pd.read_csv(path_tracks, index_col=0, sep=';')
-        print('Track flow data description:\n', df_features_nonan.describe())
-        print('Columns:', list(df_features_nonan.columns))
+    # --- Train / Val / Test split by track ---
+    unique_track_ids = np.unique(track_ids)
+    numb_train_tracks = round(len(unique_track_ids) * train_size)
 
-        ix_wanted_cols = [np.where(df_features_nonan.columns == _i)[0][0]
-                          for _i in wanted_cols_np]
-        data_df_out = df_features_nonan.loc[:, wanted_cols_out]
-        track_ids = df_features_nonan.loc[:, 'id']
+    track_ids_train = unique_track_ids[:numb_train_tracks]
+    track_ids_val_test = unique_track_ids[numb_train_tracks:]
+    numb_val_tracks = round(len(track_ids_val_test) * 0.5)
+    track_ids_val = track_ids_val_test[:numb_val_tracks]
+    track_ids_test = track_ids_val_test[numb_val_tracks:]
 
-        # --- Train / Val / Test split by track ---
-        unique_track_ids = np.unique(track_ids)
-        numb_train_tracks = round(len(unique_track_ids) * train_size)
+    idx_train_tracks = np.concatenate(
+        [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_train])
+    idx_val_tracks = np.concatenate(
+        [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_val])
+    idx_test_tracks = np.concatenate(
+        [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_test])
 
-        track_ids_train = unique_track_ids[:numb_train_tracks]
-        track_ids_val_test = unique_track_ids[numb_train_tracks:]
-        numb_val_tracks = round(len(track_ids_val_test) * 0.5)
-        track_ids_val = track_ids_val_test[:numb_val_tracks]
-        track_ids_test = track_ids_val_test[numb_val_tracks:]
+    id_col = np.where(df_features_nonan.columns == 'id')[0]
 
-        idx_train_tracks = np.concatenate(
-            [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_train])
-        idx_val_tracks = np.concatenate(
-            [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_val])
-        idx_test_tracks = np.concatenate(
-            [np.where(df_features_nonan.iloc[:, 0] == _id)[0] for _id in track_ids_test])
+    # --- Input normalization (id appended as last column) ---
+    normalized_input_features, mean_input, std_input = standardize_data(
+        data=df_features_nonan.iloc[:, ix_wanted_cols])
 
-        id_col = np.where(df_features_nonan.columns == 'id')[0]
+    train_sequences = normalized_input_features.iloc[idx_train_tracks, :].copy()
+    val_sequences = normalized_input_features.iloc[idx_val_tracks, :].copy()
+    test_sequences = normalized_input_features.iloc[idx_test_tracks, :].copy()
 
-        # --- Input normalization (id appended as last column) ---
-        normalized_input_features, mean_input, std_input = standardize_data(
-            data=df_features_nonan.iloc[:, ix_wanted_cols])
+    train_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_train_tracks, id_col[0]]
+    val_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_val_tracks, id_col[0]]
+    test_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_test_tracks, id_col[0]]
 
-        train_sequences = normalized_input_features.iloc[idx_train_tracks, :].copy()
-        val_sequences = normalized_input_features.iloc[idx_val_tracks, :].copy()
-        test_sequences = normalized_input_features.iloc[idx_test_tracks, :].copy()
+    # --- Output normalization (id appended as last column) ---
+    normalized_output_features, mean_output, std_output = standardize_data(
+        data=data_df_out.iloc[:, 1:])
 
-        train_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_train_tracks, id_col[0]]
-        val_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_val_tracks, id_col[0]]
-        test_sequences.loc[:, 'id'] = df_features_nonan.iloc[idx_test_tracks, id_col[0]]
+    train_labels = normalized_output_features.iloc[idx_train_tracks, :].copy()
+    val_labels = normalized_output_features.iloc[idx_val_tracks, :].copy()
+    test_labels = normalized_output_features.iloc[idx_test_tracks, :].copy()
 
-        # --- Output normalization (id appended as last column) ---
-        normalized_output_features, mean_output, std_output = standardize_data(
-            data=data_df_out.iloc[:, 1:])
+    train_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_train_tracks, id_col[0]]
+    val_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_val_tracks, id_col[0]]
+    test_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_test_tracks, id_col[0]]
 
-        train_labels = normalized_output_features.iloc[idx_train_tracks, :].copy()
-        val_labels = normalized_output_features.iloc[idx_val_tracks, :].copy()
-        test_labels = normalized_output_features.iloc[idx_test_tracks, :].copy()
+    # --- Model / optimizer ---
+    model = FishTrackLSTM(input_size + output_size, output_size,
+                          hidden_size=hidden_size, num_layers=num_layers,
+                          dropout=dropout_prob).to(device)
 
-        train_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_train_tracks, id_col[0]]
-        val_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_val_tracks, id_col[0]]
-        test_labels.loc[:, 'id'] = df_features_nonan.iloc[idx_test_tracks, id_col[0]]
+    # Initialize forget-gate bias to 3 (keeps memory open early in training)
+    model.lstm.bias_hh_l0.data[hidden_size:2 * hidden_size] = 3
 
-        # --- Model / optimizer ---
-        model = FishTrackLSTM(input_size + output_size, output_size,
-                              hidden_size=hidden_size, num_layers=num_layers,
-                              dropout=dropout_prob).to(device)
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate)
+    scheduler = ReduceLROnPlateau(optimizer, mode='min', patience=2, factor=0.5)
+    criterion = nn.MSELoss()
+    early_stopping = EarlyStopping(patience=5, verbose=True)
 
-        # Initialize forget-gate bias to 3 (keeps memory open early in training)
-        model.lstm.bias_hh_l0.data[hidden_size:2 * hidden_size] = 3
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print('Total number of trainable parameters:', n_params)
 
-        optimizer = optim.Adam(model.parameters(), lr=learning_rate)
-        scheduler = ReduceLROnPlateau(optimizer, mode='min', patience=2, factor=0.5)
-        criterion = nn.MSELoss()
-        early_stopping = EarlyStopping(patience=5, verbose=True)
+    # --- Training ---
+    train_loss_list = []
+    val_loss_list = []
 
-        n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        print('Total number of trainable parameters:', n_params)
+    for epoch in range(num_epochs):
+        print(f'Epoch [{epoch + 1}/{num_epochs}]')
 
-        # --- Training ---
-        train_loss_list = []
-        val_loss_list = []
-
-        for epoch in range(num_epochs):
-            print(f'Epoch [{epoch + 1}/{num_epochs}]')
-
-            epoch_train_loss = run_epoch(
-                model, criterion, optimizer, track_ids_train,
-                train_sequences, train_labels, chunk_size, device, train=True)
-            epoch_val_loss = run_epoch(
-                model, criterion, optimizer, track_ids_val,
-                val_sequences, val_labels, chunk_size, device, train=False)
-
-            train_loss_list.append(epoch_train_loss)
-            val_loss_list.append(epoch_val_loss)
-
-            print(f'Training Loss: {epoch_train_loss:.4f}, '
-                  f'Validation Loss: {epoch_val_loss:.4f}')
-
-            early_stopping(epoch_val_loss, epoch)
-            scheduler.step(epoch_val_loss)
-
-            if early_stopping.early_stop:
-                print("Early stopping triggered.")
-                break
-
-        print('---------- DONE Training ----------')
-
-        # --- Save model ---
-        model.to("cpu")
-        scripted_model = torch.jit.script(model)
-        save_path_model = out_path / (r'lstm_seq_model%s.pt' % save_acr)
-        scripted_model.save(save_path_model)
-        print(f"Model saved to {save_path_model}")
-
-        # --- Predictions on all sets (standardized units) ---
-        model.to(device)
-        _, train_pred_n, train_true_n = run_epoch(
+        epoch_train_loss = run_epoch(
             model, criterion, optimizer, track_ids_train,
-            train_sequences, train_labels, chunk_size, device,
-            train=False, collect_predictions=True)
-        _, val_pred_n, val_true_n = run_epoch(
+            train_sequences, train_labels, chunk_size, device, train=True)
+        epoch_val_loss = run_epoch(
             model, criterion, optimizer, track_ids_val,
-            val_sequences, val_labels, chunk_size, device,
-            train=False, collect_predictions=True)
-        _, test_pred_n, test_true_n = run_epoch(
-            model, criterion, optimizer, track_ids_test,
-            test_sequences, test_labels, chunk_size, device,
-            train=False, collect_predictions=True)
+            val_sequences, val_labels, chunk_size, device, train=False)
 
-        # --- Back to physical units ---
-        train_pred = inverse_standardize_data(train_pred_n, mean_output, std_output)
-        train_true = inverse_standardize_data(train_true_n, mean_output, std_output)
-        val_pred = inverse_standardize_data(val_pred_n, mean_output, std_output)
-        val_true = inverse_standardize_data(val_true_n, mean_output, std_output)
-        test_pred = inverse_standardize_data(test_pred_n, mean_output, std_output)
-        test_true = inverse_standardize_data(test_true_n, mean_output, std_output)
+        train_loss_list.append(epoch_train_loss)
+        val_loss_list.append(epoch_val_loss)
 
-        # --- Metrics ---
-        metrics = {}
-        metrics.update(compute_metrics(train_true, train_pred, 'train'))
-        metrics.update(compute_metrics(val_true, val_pred, 'val'))
-        metrics.update(compute_metrics(test_true, test_pred, 'test'))
+        print(f'Training Loss: {epoch_train_loss:.4f}, '
+              f'Validation Loss: {epoch_val_loss:.4f}')
 
-        print("\n--- Metrics [cm/s] ---")
-        print(f"Train MSE: {100 * metrics['mse_train']:.2f}  MAE: {100 * metrics['mae_train']:.2f}")
-        print(f"Val   MSE: {100 * metrics['mse_val']:.2f}  MAE: {100 * metrics['mae_val']:.2f}")
-        print(f"Test  MSE: {100 * metrics['mse_test']:.2f}  MAE: {100 * metrics['mae_test']:.2f}")
-        print(f"Test R2 (u, v, xy, |U|): {metrics['r2_x_test']:.3f}, {metrics['r2_y_test']:.3f}, "
-              f"{metrics['r2_xy_test']:.3f}, {metrics['r2_U_test']:.3f}")
+        early_stopping(epoch_val_loss, epoch)
+        scheduler.step(epoch_val_loss)
 
-        df_metrics = pd.DataFrame.from_dict(metrics, orient='index', columns=['metric'])
-        metrics_file = out_path / (r'metrics_train_test_lstm_seq%s.csv' % save_acr)
-        df_metrics.to_csv(metrics_file, float_format='%0.4f')
-        print(f"Metrics saved to {metrics_file}")
+        if early_stopping.early_stop:
+            print("Early stopping triggered.")
+            break
 
-        # --- Plots ---
-        plot_loss_curve(train_loss_list, val_loss_list, out_path, save_acr)
+    print('---------- DONE Training ----------')
 
-        plot_train_and_test_results(
-            train_true=train_true, train_pred=train_pred,
-            r2_x_train=metrics['r2_x_train'], r2_y_train=metrics['r2_y_train'],
-            test_true=test_true, test_pred=test_pred,
-            r2_x_test=metrics['r2_x_test'], r2_y_test=metrics['r2_y_test'],
-            out_path=out_path, save_acr=save_acr)
+    # --- Save model ---
+    model.to("cpu")
+    scripted_model = torch.jit.script(model)
+    save_path_model = out_path / (r'lstm_seq_model%s.pt' % save_acr)
+    scripted_model.save(save_path_model)
+    print(f"Model saved to {save_path_model}")
 
-        plot_test_results(
-            test_true=test_true, test_pred=test_pred,
-            r2_x_test=metrics['r2_x_test'], r2_y_test=metrics['r2_y_test'],
-            out_path=out_path, save_acr=save_acr)
+    # --- Predictions on all sets (standardized units) ---
+    model.to(device)
+    _, train_pred_n, train_true_n = run_epoch(
+        model, criterion, optimizer, track_ids_train,
+        train_sequences, train_labels, chunk_size, device,
+        train=False, collect_predictions=True)
+    _, val_pred_n, val_true_n = run_epoch(
+        model, criterion, optimizer, track_ids_val,
+        val_sequences, val_labels, chunk_size, device,
+        train=False, collect_predictions=True)
+    _, test_pred_n, test_true_n = run_epoch(
+        model, criterion, optimizer, track_ids_test,
+        test_sequences, test_labels, chunk_size, device,
+        train=False, collect_predictions=True)
 
-        print('Total runtime: %0.2f s' % (timeit.default_timer() - START))
-        print(f"Done! Results saved in {out_path}")
-    
+    # --- Back to physical units ---
+    train_pred = inverse_standardize_data(train_pred_n, mean_output, std_output)
+    train_true = inverse_standardize_data(train_true_n, mean_output, std_output)
+    val_pred = inverse_standardize_data(val_pred_n, mean_output, std_output)
+    val_true = inverse_standardize_data(val_true_n, mean_output, std_output)
+    test_pred = inverse_standardize_data(test_pred_n, mean_output, std_output)
+    test_true = inverse_standardize_data(test_true_n, mean_output, std_output)
+
+    # --- Metrics ---
+    metrics = {}
+    metrics.update(compute_metrics(train_true, train_pred, 'train'))
+    metrics.update(compute_metrics(val_true, val_pred, 'val'))
+    metrics.update(compute_metrics(test_true, test_pred, 'test'))
+
+    print("\n--- Metrics [cm/s] ---")
+    print(f"Train MSE: {100 * metrics['mse_train']:.2f}  MAE: {100 * metrics['mae_train']:.2f}")
+    print(f"Val   MSE: {100 * metrics['mse_val']:.2f}  MAE: {100 * metrics['mae_val']:.2f}")
+    print(f"Test  MSE: {100 * metrics['mse_test']:.2f}  MAE: {100 * metrics['mae_test']:.2f}")
+    print(f"Test R2 (u, v, xy, |U|): {metrics['r2_x_test']:.3f}, {metrics['r2_y_test']:.3f}, "
+          f"{metrics['r2_xy_test']:.3f}, {metrics['r2_U_test']:.3f}")
+
+    df_metrics = pd.DataFrame.from_dict(metrics, orient='index', columns=['metric'])
+    metrics_file = out_path / (r'metrics_train_test_lstm_seq%s.csv' % save_acr)
+    df_metrics.to_csv(metrics_file, float_format='%0.4f')
+    print(f"Metrics saved to {metrics_file}")
+
+    # --- Plots ---
+    plot_loss_curve(train_loss_list, val_loss_list, out_path, save_acr)
+
+    plot_train_and_test_results(
+        train_true=train_true, train_pred=train_pred,
+        r2_x_train=metrics['r2_x_train'], r2_y_train=metrics['r2_y_train'],
+        test_true=test_true, test_pred=test_pred,
+        r2_x_test=metrics['r2_x_test'], r2_y_test=metrics['r2_y_test'],
+        out_path=out_path, save_acr=save_acr)
+
+    plot_test_results(
+        test_true=test_true, test_pred=test_pred,
+        r2_x_test=metrics['r2_x_test'], r2_y_test=metrics['r2_y_test'],
+        out_path=out_path, save_acr=save_acr)
+
+    print('Total runtime: %0.2f s' % (timeit.default_timer() - START))
+    print(f"Done! Results saved in {out_path}")
+
