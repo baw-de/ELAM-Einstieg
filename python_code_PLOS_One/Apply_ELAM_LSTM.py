@@ -39,10 +39,10 @@ without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
 
 Author: Abbas El Hachem
 Institution: Bundesanstalt für Wasserbau | BAW
-Copyright: (c) 2025, Bundesanstalt für Wasserbau | BAW
+Copyright: (c) 2026, Bundesanstalt für Wasserbau | BAW
 """
 
-__version__ = 0.3
+__version__ = 0.1
 
 # %% define imports
 import os
